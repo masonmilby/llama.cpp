@@ -1055,9 +1055,7 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
     std::vector<common_memory_breakdown_row> rows;
     rows.reserve(devices.size() + 1 + memory_breakdown.size());
 
-    for (size_t i = 0; i < devices.size(); i++) {
-        ggml_backend_dev_t dev = devices[i];
-
+    auto push_device_row = [&](ggml_backend_dev_t dev, const llama_memory_breakdown_data & mb) {
         common_memory_breakdown_row row;
         row.kind        = common_memory_breakdown_row::DEVICE;
         row.name        = ggml_backend_dev_name(dev);
@@ -1072,10 +1070,40 @@ std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const stru
         ggml_backend_dev_memory(dev, &free, &total);
         row.total   = total;
         row.free    = free;
-        row.model   = mb_dev[i].model;
-        row.context = mb_dev[i].context;
-        row.compute = mb_dev[i].compute;
+        row.model   = mb.model;
+        row.context = mb.context;
+        row.compute = mb.compute;
         rows.push_back(std::move(row));
+    };
+
+    for (size_t i = 0; i < devices.size(); i++) {
+        ggml_backend_dev_t dev = devices[i];
+        if (!ggml_backend_dev_is_meta(dev)) {
+            push_device_row(dev, mb_dev[i]);
+            continue;
+        }
+
+        // report a tensor split's cards rather than its meta device, so the router books the model where it sits;
+        // the breakdown has no per-card numbers, so each card takes the share its memory has of the meta device's
+        const size_t n_simple = ggml_backend_meta_dev_n_devs(dev);
+        double total_simple = 0.0;
+        for (size_t j = 0; j < n_simple; j++) {
+            size_t free, total;
+            ggml_backend_dev_memory(ggml_backend_meta_dev_simple_dev(dev, j), &free, &total);
+            total_simple += (double) total;
+        }
+        for (size_t j = 0; j < n_simple; j++) {
+            ggml_backend_dev_t simple = ggml_backend_meta_dev_simple_dev(dev, j);
+            size_t free, total;
+            ggml_backend_dev_memory(simple, &free, &total);
+            const double share = total_simple > 0.0 ? (double) total / total_simple : 1.0 / (double) n_simple;
+
+            llama_memory_breakdown_data mb;
+            mb.model   = (size_t) ((double) mb_dev[i].model   * share);
+            mb.context = (size_t) ((double) mb_dev[i].context * share);
+            mb.compute = (size_t) ((double) mb_dev[i].compute * share);
+            push_device_row(simple, mb);
+        }
     }
 
     {
